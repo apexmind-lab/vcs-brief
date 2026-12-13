@@ -9,8 +9,8 @@ fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_vcs-brief")
 }
 
-fn run_git(dir: &Path, args: &[&str]) {
-    let out = Command::new("git")
+fn run_git_output(dir: &Path, args: &[&str]) -> Output {
+    Command::new("git")
         .args(args)
         .current_dir(dir)
         .env("GIT_AUTHOR_NAME", "Tester")
@@ -18,7 +18,11 @@ fn run_git(dir: &Path, args: &[&str]) {
         .env("GIT_COMMITTER_NAME", "Tester")
         .env("GIT_COMMITTER_EMAIL", "tester@example.com")
         .output()
-        .expect("git command should spawn");
+        .expect("git command should spawn")
+}
+
+fn run_git(dir: &Path, args: &[&str]) {
+    let out = run_git_output(dir, args);
     assert!(
         out.status.success(),
         "git {:?} failed: {}",
@@ -36,6 +40,8 @@ fn init_repo_with_origin() -> (TempDir, std::path::PathBuf, std::path::PathBuf) 
 
     run_git(&bare, &["init", "--bare", "-b", "master"]);
     run_git(&work, &["init", "-b", "master"]);
+    run_git(&work, &["config", "user.name", "Tester"]);
+    run_git(&work, &["config", "user.email", "tester@example.com"]);
     fs::write(work.join("README.md"), "hello\n").unwrap();
     run_git(&work, &["add", "README.md"]);
     run_git(&work, &["commit", "-m", "initial commit"]);
@@ -173,11 +179,7 @@ fn git_conflict_states_and_500_file_budget_truncation() {
     fs::write(work.join("README.md"), "from master\n").unwrap();
     run_git(&work, &["commit", "-am", "commit master"]);
 
-    let merge = Command::new("git")
-        .args(["merge", "branch-a"])
-        .current_dir(&work)
-        .output()
-        .unwrap();
+    let merge = run_git_output(&work, &["merge", "branch-a"]);
     assert!(!merge.status.success());
 
     let out = run_cli(&work, &["git", "--json"], None);
@@ -191,11 +193,7 @@ fn git_conflict_states_and_500_file_budget_truncation() {
 
     // Rebase conflict state
     run_git(&work, &["checkout", "branch-a"]);
-    let rebase = Command::new("git")
-        .args(["rebase", "master"])
-        .current_dir(&work)
-        .output()
-        .unwrap();
+    let rebase = run_git_output(&work, &["rebase", "master"]);
     assert!(!rebase.status.success());
     let rb_out = run_cli(&work, &["git", "--json"], None);
     let rb_json: Value = serde_json::from_slice(&rb_out.stdout).unwrap();
@@ -203,20 +201,12 @@ fn git_conflict_states_and_500_file_budget_truncation() {
     run_git(&work, &["rebase", "--abort"]);
 
     // Cherry-pick conflict state
-    let branch_a_sha = Command::new("git")
-        .args(["rev-parse", "branch-a"])
-        .current_dir(&work)
-        .output()
-        .unwrap();
+    let branch_a_sha = run_git_output(&work, &["rev-parse", "branch-a"]);
     let cp_sha = String::from_utf8_lossy(&branch_a_sha.stdout)
         .trim()
         .to_string();
     run_git(&work, &["checkout", "master"]);
-    let cp = Command::new("git")
-        .args(["cherry-pick", &cp_sha])
-        .current_dir(&work)
-        .output()
-        .unwrap();
+    let cp = run_git_output(&work, &["cherry-pick", &cp_sha]);
     assert!(!cp.status.success());
     let cp_out = run_cli(&work, &["git", "--json"], None);
     let cp_json: Value = serde_json::from_slice(&cp_out.stdout).unwrap();
@@ -896,11 +886,7 @@ fn git_upstream_divergence_large_branch_diff_and_revert_bisect_states() {
     .to_string();
     fs::write(work.join("conflict.txt"), "v3\n").unwrap();
     run_git(&work, &["commit", "-am", "v3"]);
-    let rev = Command::new("git")
-        .args(["revert", &v1_sha])
-        .current_dir(&work)
-        .output()
-        .unwrap();
+    let rev = run_git_output(&work, &["revert", &v1_sha]);
     assert!(!rev.status.success());
     let rev_json: Value =
         serde_json::from_slice(&run_cli(&work, &["git", "--json"], None).stdout).unwrap();
@@ -938,11 +924,7 @@ fn git_plain_text_renders_all_states_and_section_overflows() {
     run_git(&work, &["checkout", "master"]);
     fs::write(work.join("README.md"), "from master\n").unwrap();
     run_git(&work, &["commit", "-am", "commit master"]);
-    let _ = Command::new("git")
-        .args(["merge", "branch-a"])
-        .current_dir(&work)
-        .output()
-        .unwrap();
+    let _ = run_git_output(&work, &["merge", "branch-a"]);
 
     // Add 35 files with long UTF-8 names so 3600 B buffer overflows across sections
     for i in 0..35 {
