@@ -1,0 +1,147 @@
+# Publish static musl `vcs-brief` to GitHub Releases when a linux-* tag is pushed.
+# Tag: linux-<short-sha> (>=12 hex, git --short=12)
+# Asset: vcs-brief-x86_64-unknown-linux-musl
+name: publish-linux-vcs-brief
+
+on:
+  push:
+    tags:
+      - "linux-*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing linux-<12-hex-sha> tag to build and (re)publish"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  TARGET: x86_64-unknown-linux-musl
+  ASSET_NAME: vcs-brief-x86_64-unknown-linux-musl
+  ZIG_VERSION: "0.14.1"
+  CARGO_ZIGBUILD_VERSION: "0.23.4"
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Resolve tag
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
+            TAG="${INPUT_TAG}"
+          else
+            TAG="${REF_NAME}"
+          fi
+          rest="${TAG#linux-}"
+          if [[ "$TAG" == *$'\n'* || "$TAG" == *$'\r'* ]] || [ "$rest" = "$TAG" ] || [[ ! "$rest" =~ ^[0-9a-f]{12,}$ ]]; then
+            echo "tag must match linux-<hex-sha> (>=12 digits, git --short=12), got: ${TAG}" >&2
+            exit 2
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ steps.meta.outputs.tag }}
+
+      - name: Check tag matches commit short sha
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          SHORT="$(git rev-parse --short=12 HEAD)"
+          EXPECTED="linux-${SHORT}"
+          if [ "${TAG}" != "$EXPECTED" ]; then
+            echo "tag ${TAG} != expected ${EXPECTED} for HEAD $(git rev-parse HEAD)" >&2
+            exit 2
+          fi
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+
+      - name: Cache cargo registry and zigbuild
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.cargo/bin
+            target
+          key: publish-linux-vcs-brief-${{ runner.os }}-${{ env.CARGO_ZIGBUILD_VERSION }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            publish-linux-vcs-brief-${{ runner.os }}-${{ env.CARGO_ZIGBUILD_VERSION }}-
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+
+      - name: Install cargo-zigbuild
+        env:
+          CARGO_ZIGBUILD_NO_MODIFY_PATH: "1"
+        run: |
+          set -euo pipefail
+          if command -v cargo-zigbuild >/dev/null 2>&1; then
+            cur="$(cargo-zigbuild --version | awk '{print $2}')"
+            if [ "$cur" = "${CARGO_ZIGBUILD_VERSION}" ]; then
+              echo "cargo-zigbuild ${cur} already installed"
+              exit 0
+            fi
+          fi
+          curl --proto '=https' --tlsv1.2 -fsSL \
+            "https://github.com/rust-cross/cargo-zigbuild/releases/download/v${CARGO_ZIGBUILD_VERSION}/cargo-zigbuild-installer.sh" \
+            | sh
+          cargo-zigbuild --version
+          test "$(cargo-zigbuild --version | awk '{print $2}')" = "${CARGO_ZIGBUILD_VERSION}"
+
+      - name: Build vcs-brief (musl)
+        run: cargo zigbuild --release --locked --target "${TARGET}"
+
+      - name: Prepare asset
+        run: |
+          set -euo pipefail
+          BIN="target/${TARGET}/release/vcs-brief"
+          test -x "$BIN"
+          FILE_OUT="$(file "$BIN")"
+          echo "$FILE_OUT"
+          echo "$FILE_OUT" | grep -qE 'ELF 64-bit LSB (pie )?executable, x86-64'
+          echo "$FILE_OUT" | grep -qE 'statically linked|static-pie linked'
+          cp "$BIN" "${RUNNER_TEMP}/${ASSET_NAME}"
+          ls -l "${RUNNER_TEMP}/${ASSET_NAME}"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          SHA="$(git rev-parse HEAD)"
+          SHORT="$(git rev-parse --short=12 HEAD)"
+          TITLE="vcs-brief linux musl ${SHORT}"
+          NOTES="Static vcs-brief for x86_64-unknown-linux-musl (${SHA}). Asset: ${ASSET_NAME}."
+          ASSET_PATH="${RUNNER_TEMP}/${ASSET_NAME}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "release ${TAG} exists; uploading asset (clobber)"
+            gh release upload "$TAG" "$ASSET_PATH" --clobber
+            gh release edit "$TAG" --latest --title "$TITLE" --notes "$NOTES"
+          else
+            gh release create "$TAG" "$ASSET_PATH" \
+              --verify-tag \
+              --latest \
+              --target "$SHA" \
+              --title "$TITLE" \
+              --notes "$NOTES"
+          fi
+          echo "published https://github.com/${GITHUB_REPOSITORY}/releases/tag/${TAG}"

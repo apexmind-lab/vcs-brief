@@ -1,0 +1,122 @@
+# Publish Windows MSVC `vcs-brief` to GitHub Releases when a windows-* tag is pushed.
+# Tag: windows-<short-sha> (>=12 hex, git --short=12)
+# Asset: vcs-brief-x86_64-pc-windows-msvc.exe
+name: publish-windows-vcs-brief
+
+on:
+  push:
+    tags:
+      - "windows-*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing windows-<12-hex-sha> tag to build and (re)publish"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: always
+  TARGET: x86_64-pc-windows-msvc
+  ASSET_NAME: vcs-brief-x86_64-pc-windows-msvc.exe
+
+jobs:
+  publish:
+    runs-on: windows-latest
+    steps:
+      - name: Resolve tag
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
+            TAG="${INPUT_TAG}"
+          else
+            TAG="${REF_NAME}"
+          fi
+          rest="${TAG#windows-}"
+          if [[ "$TAG" == *$'\n'* || "$TAG" == *$'\r'* ]] || [ "$rest" = "$TAG" ] || [[ ! "$rest" =~ ^[0-9a-f]{12,}$ ]]; then
+            echo "tag must match windows-<hex-sha> (>=12 digits, git --short=12), got: ${TAG}" >&2
+            exit 2
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ steps.meta.outputs.tag }}
+
+      - name: Check tag matches commit short sha
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          SHORT="$(git rev-parse --short=12 HEAD)"
+          EXPECTED="windows-${SHORT}"
+          if [ "${TAG}" != "$EXPECTED" ]; then
+            echo "tag ${TAG} != expected ${EXPECTED} for HEAD $(git rev-parse HEAD)" >&2
+            exit 2
+          fi
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache cargo registry and target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: publish-windows-vcs-brief-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            publish-windows-vcs-brief-${{ runner.os }}-
+
+      - name: Build vcs-brief (windows-msvc)
+        run: cargo build --release --locked --target "${TARGET}"
+
+      - name: Prepare asset
+        run: |
+          set -euo pipefail
+          BIN="target/${TARGET}/release/vcs-brief.exe"
+          test -f "$BIN"
+          cp "$BIN" "${RUNNER_TEMP}/${ASSET_NAME}"
+          ls -l "${RUNNER_TEMP}/${ASSET_NAME}"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          SHA="$(git rev-parse HEAD)"
+          SHORT="$(git rev-parse --short=12 HEAD)"
+          TITLE="vcs-brief windows msvc ${SHORT}"
+          NOTES="Windows MSVC vcs-brief for x86_64-pc-windows-msvc (${SHA}). Asset: ${ASSET_NAME}."
+          ASSET_PATH="${RUNNER_TEMP}/${ASSET_NAME}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "release ${TAG} exists; uploading asset (clobber)"
+            gh release upload "$TAG" "$ASSET_PATH" --clobber
+            gh release edit "$TAG" --latest=false --title "$TITLE" --notes "$NOTES"
+          else
+            gh release create "$TAG" "$ASSET_PATH" \
+              --verify-tag \
+              --latest=false \
+              --target "$SHA" \
+              --title "$TITLE" \
+              --notes "$NOTES"
+          fi
+          echo "published https://github.com/${GITHUB_REPOSITORY}/releases/tag/${TAG}"
